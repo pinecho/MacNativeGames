@@ -530,6 +530,10 @@ static uint64_t hidZeroSince, hidImuTriedAt;   /* main run loop; reset by hid_mo
 static int hidImuRetries;
 static BOOL hidImuLive;
 static double hidAccScale[3] = {8.0 / 32768, 8.0 / 32768, 8.0 / 32768}, hidGyroScale[3] = {2000.0 / 32768, 2000.0 / 32768, 2000.0 / 32768}, hidGyroOrigin[3];
+/* No usable calibration: the nominal acceleration scale can be far off (a Beitong Kunpeng 20, "BTP-KP20D NS WIRED", has
+   every SPI byte 0xFF and reads about 11700 steps at rest, not 4096), which would keep the orientation from ever finding
+   gravity. 1 G is taken from the first moment the controller is held still. */
+static BOOL hidAccLearn; static double hidAccSum; static int hidAccCount;
 static int16_t le16(const uint8_t *p) { return (int16_t)(p[0] | p[1] << 8); }
 /* Output report `id`: the packet counter, then `body` (0x01: rumble for both sides, subcommand, its argument; 0x10: rumble). */
 static void hid_write(IOHIDDeviceRef d, uint8_t id, const uint8_t *body, int n) {   /* any queue */
@@ -582,7 +586,7 @@ static void hid_calibration(const uint8_t *c, const char *which) {
         accOrigin[i] = le16(c + 2 * i); gyroOrigin[i] = le16(c + 12 + 2 * i);
         if (abs(accOrigin[i]) >= 1000) accOrigin[i] = 0;
         if (abs(gyroOrigin[i]) >= 1000) gyroOrigin[i] = 0;
-        if (le16(c + 6 + 2 * i) - accOrigin[i] <= 0 || le16(c + 18 + 2 * i) - gyroOrigin[i] <= 0) { fprintf(stderr, "[gyro] %s HID calibration unusable: nominal scales kept\n", which); return; }
+        if (le16(c + 6 + 2 * i) - accOrigin[i] <= 0 || le16(c + 18 + 2 * i) - gyroOrigin[i] <= 0) { fprintf(stderr, "[gyro] %s HID calibration unusable: nominal scales kept, 1 G learned at rest\n", which); hidAccLearn = YES; hidAccSum = 0; hidAccCount = 0; return; }
     }
     for (int i = 0; i < 3; i++) {
         hidAccScale[i] = 4.0 / (le16(c + 6 + 2 * i) - accOrigin[i]);
@@ -590,6 +594,7 @@ static void hid_calibration(const uint8_t *c, const char *which) {
         hidGyroScale[i] = 936.0 / (le16(c + 18 + 2 * i) - gyroOrigin[i]);
     }
     fprintf(stderr, "[gyro] %s HID calibration: acc %.6f G, gyro %.4f deg/s per step, gyro origin %d %d %d\n", which, hidAccScale[0], hidGyroScale[0], gyroOrigin[0], gyroOrigin[1], gyroOrigin[2]);
+    hidAccLearn = NO;   /* a usable user calibration after an unusable factory one: its scale stands */
 }
 static void hid_report(void *ctx, IOReturn result, void *sender, IOHIDReportType type, uint32_t id, uint8_t *p, CFIndex len) {   /* main run loop */
     (void)sender; (void)type;
@@ -644,6 +649,15 @@ static void hid_report(void *ctx, IOReturn result, void *sender, IOHIDReportType
         const uint8_t *s = p + 13 + 12 * k;
         double raw[6];
         for (int i = 0; i < 6; i++) raw[i] = le16(s + 2 * i);
+        if (hidAccLearn) {   /* still: every rotation rate within 100 steps; 64 such samples in a row give the steps of 1 G */
+            if (fmax(fabs(raw[3]), fmax(fabs(raw[4]), fabs(raw[5]))) < 100) { hidAccSum += sqrt(raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]); hidAccCount++; }
+            else { hidAccSum = 0; hidAccCount = 0; }
+            if (hidAccCount >= 64) {
+                double steps = hidAccSum / hidAccCount;
+                if (steps > 1000) { for (int i = 0; i < 3; i++) hidAccScale[i] = 1.0 / steps; fprintf(stderr, "[gyro] 1 G learned at rest: %.0f steps\n", steps); }
+                hidAccLearn = NO;
+            }
+        }
         for (int i = 0; i < 3; i++) { raw[i] *= hidAccScale[i]; raw[3 + i] = (raw[3 + i] - hidGyroOrigin[i]) * hidGyroScale[i] * (M_PI / 180); }
         /* to GCMotion's frame (x right, y top edge, z out of the face; acceleration as gravity: face up z = -1 G) */
         /* Right Joy-Con reverses raw Y/Z relative to Pro (SDL Switch sensor mapping). */
@@ -707,7 +721,7 @@ static BOOL hid_motion_start(GCController *c) {   /* main queue */
         return NO;
     }
     motionPad = c; hidJoyConRight = joyConRight;
-    hidMotion = YES; hidLast = 0; hidUserCalibration = NO;
+    hidMotion = YES; hidLast = 0; hidUserCalibration = NO; hidAccLearn = NO;
     hidZeroSince = hidImuTriedAt = 0; hidImuRetries = 0; hidImuLive = NO;
     c.motion.valueChangedHandler = nil;   /* sensors stay active: GameController keeps the IMU reporting */
     native_motion_deadzone_default(1.2); native_motion_live(1);
@@ -727,6 +741,7 @@ static void hid_motion_stop(void) {   /* main queue */
     runtime_gamepad_switch_left(NULL, -1, -1);
     runtime_gamepad_switch_right(NULL, -1, -1);
     runtime_gamepad_switch_capture(NULL, 0);
+    hidAccLearn = NO;
     hidMotion = NO; hid_close_unused(); native_motion_deadzone_default(0);
 }
 /* The left Joy-Con of a paired set (057e:2006): opened for rumble; of its input only the battery is read (GameController
